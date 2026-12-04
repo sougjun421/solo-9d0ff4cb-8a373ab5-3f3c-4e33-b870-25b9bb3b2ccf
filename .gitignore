@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# 运行期生成的内置 PNG 样例（由 scripts/prepare_samples.py 与 demo 接口幂等生成）
+/data/
+data/
+
+# 环境与日志
+.env
+*.log
+
+# 编辑器
+.vscode/
+.idea/

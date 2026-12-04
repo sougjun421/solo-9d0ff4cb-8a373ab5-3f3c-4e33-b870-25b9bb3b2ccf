@@ -1,0 +1,31 @@
+services:
+  seal-qc-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: seal-qc-trainer:1.0.0
+    container_name: seal-qc-trainer
+    # 宿主机 8000 -> 容器 8000；打开 http://localhost:8000/docs
+    ports:
+      - "8000:8000"
+    environment:
+      SEAL_QC_DATA_DIR: /data
+      SEAL_QC_HOST: "0.0.0.0"
+      SEAL_QC_PORT: "8000"
+      SEAL_QC_BATCH_CAP: "4"
+      SEAL_QC_LR: "1.0"
+    volumes:
+      # 样例 PNG 生成在宿主机 ./data/samples，方便查看；也可把自己的 PNG
+      # 清单放到 ./data 下，容器内用 /data/... 路径引用。
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); raise SystemExit(0 if r.status==200 else 1)"
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 6
