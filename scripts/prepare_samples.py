@@ -34,6 +34,20 @@ def main() -> int:
             f"  - {item['key']:<16} root={item['root']} "
             f"manifests={item['manifests']} entries={item['entries']} files={item['files']}"
         )
+
+    # 送检 /docs 示例所需的临界边界 PNG（依赖 bad_images 第 1 步确定性权重）
+    try:
+        from app.inspection_demo import ensure_inspection_triage_asset
+
+        triage = ensure_inspection_triage_asset(Path(args.data_dir))
+        print(
+            f"  - inspection_triage  critical={Path(triage['path']).name} "
+            f"created={triage['created']} path={triage['path']}"
+        )
+    except Exception as exc:  # 样例准备不应阻断服务启动；demo 接口仍会惰性合成
+        print(f"[prepare_samples] WARNING: 送检临界样例生成失败（可由 /demo/inspection-triage 惰性生成）: "
+              f"{type(exc).__name__}: {exc}")
+
     print("[prepare_samples] done")
     return 0
 

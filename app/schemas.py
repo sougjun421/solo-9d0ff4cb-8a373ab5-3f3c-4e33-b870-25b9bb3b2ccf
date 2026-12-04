@@ -103,3 +103,68 @@ class ScenarioOut(BaseModel):
     title: str
     description: str
     endpoint: str
+
+
+# ---------------------------------------------------------------------------
+# 送检（定点整数控制器）
+# ---------------------------------------------------------------------------
+
+
+class InspectionParams(BaseModel):
+    """送检参数：指定**已提交步号**与服务端可访问的本地 PNG 路径。
+
+    服务端取该步 ``weights_after_commit`` 的权重生成定点参数；
+    图像特征沿用训练服务的固定变换（z_mean=(mean-128)/64, z_var=var/512）。
+    """
+
+    step: int = Field(
+        ..., ge=1,
+        description="已成功提交的训练步号（使用该步**提交后**的权重；必须 <= 会话当前步数）",
+        examples=[1, 4],
+    )
+    path: str = Field(
+        ..., min_length=1,
+        description="运行服务的进程/容器内可访问的本地 PNG 路径（与训练清单同一约定，不做上传）",
+        examples=["/data/samples/bad_images/station_a/a_intact_01.png"],
+    )
+    fallback: Literal["manual", "recompute"] = Field(
+        "manual",
+        description=(
+            "整数结果不能被量化误差保证同判（或控制器 i32 越界）时的去向："
+            "manual=转人工队列且不计算原模型分数（默认）；"
+            "recompute=由服务端用选中步的浮点权重复算原模型分数后给结论"
+        ),
+    )
+    recompute: Optional[bool] = Field(
+        None,
+        description="便捷别名：true 等价于 fallback=\"recompute\"（仅在需要时才计算原模型分数）",
+    )
+    feature_scale: Optional[int] = Field(
+        None, ge=1, le=10_000_000,
+        description="可选：显式特征量化尺度 Sf；省略时服务端在 i32 安全候选中自动选最高精度",
+    )
+    weight_scale: Optional[int] = Field(
+        None, ge=1, le=10_000_000,
+        description="可选：显式系数量化尺度 Sw；必须与 feature_scale 同时提供",
+    )
+
+    @model_validator(mode="after")
+    def _resolve_scales_and_recompute(self) -> "InspectionParams":
+        if (self.feature_scale is None) != (self.weight_scale is None):
+            raise ValueError("feature_scale 与 weight_scale 必须同时提供或同时省略")
+        if self.recompute is True:
+            self.fallback = "recompute"
+        elif self.recompute is False and self.fallback == "manual":
+            # 显式 recompute=false 与默认 manual 一致，无需改动
+            pass
+        return self
+
+
+class InspectionStepIn(InspectionParams):
+    """会话内送检请求体（session_id 来自路径）。"""
+
+
+class InspectionSubmitIn(InspectionParams):
+    """顶层送检请求体（会话 ID 放在 body，兼容 POST /inspections）。"""
+
+    session_id: str = Field(..., min_length=1, description="训练会话 ID")

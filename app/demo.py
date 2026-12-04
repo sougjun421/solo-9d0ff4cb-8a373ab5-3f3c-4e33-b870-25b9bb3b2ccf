@@ -263,4 +263,6 @@ def run_interrupt_retry_demo(data_dir: Optional[str | Path] = None) -> Dict[str,
 
 
 def scenarios_catalog() -> List[Dict[str, str]]:
-    return list_scenario_meta()
+    from .inspection_demo import TRIAGE_META
+
+    return list_scenario_meta() + [dict(TRIAGE_META)]

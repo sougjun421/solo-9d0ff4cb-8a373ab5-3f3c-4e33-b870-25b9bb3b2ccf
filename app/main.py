@@ -16,6 +16,8 @@ from fastapi.responses import JSONResponse
 
 from . import __version__, config
 from .demo import run_bad_images_demo, run_interrupt_retry_demo, scenarios_catalog
+from .inspection import StepNotCommitted, run_inspection
+from .inspection_demo import run_inspection_triage_demo
 from .engine import (
     SessionCompleted,
     SessionNotFound,
@@ -28,13 +30,21 @@ from .engine import (
     list_sessions,
     run_until_done,
 )
-from .schemas import ArmFaultRequest, InterruptRequest, RunRequest, SessionCreate
+from .schemas import (
+    ArmFaultRequest,
+    InspectionStepIn,
+    InspectionSubmitIn,
+    InterruptRequest,
+    RunRequest,
+    SessionCreate,
+)
 
 TAGS = [
     {"name": "系统", "description": "健康检查与元信息"},
-    {"name": "内置样例", "description": "在 /docs 一键试跑坏图处理与工位中断重试"},
+    {"name": "内置样例", "description": "在 /docs 一键试跑坏图处理、中断重试与定点送检分拣"},
     {"name": "训练会话", "description": "接收两份有序 PNG 清单，逐步执行双工位同步训练"},
     {"name": "中断注入", "description": "手工注入工位中断，验证步前状态保留与原步重试"},
+    {"name": "送检·定点控制器", "description": "指定训练会话/已提交步号/本地 PNG，生成定点参数并用模拟 i32 控制器实际打分"},
 ]
 
 app = FastAPI(
@@ -45,9 +55,15 @@ app = FastAPI(
         "以灰度均值与方差为特征并行训练同一个逻辑回归模型。\n\n"
         "每步两边从同一份权重出发、按相同上限各取一批，梯度按**两批有效样本总数**平均；"
         "两批都没有有效样本时只推进取样位置；任一工位中断时权重与两边游标停在步前，可重试原步。\n\n"
-        "建议从 `/docs` 下方的 **内置样例** 两个按钮开始：\n"
+        "新增**封口质检送检 API**（标签「送检·定点控制器」）：指定训练会话、**已提交步号**与本地 PNG，"
+        "服务端用该步提交后的权重生成定点参数、把现有特征按配套尺度量化为整数，"
+        "本地模拟有符号 32 位控制器逐条乘加并检查越界；计入系数/特征量化误差后"
+        "**能保证与原模型同判**才采用整数结果（去向：控制器自动判定），"
+        "临界/越界照片转人工队列，或按 `fallback=recompute` 由服务端复算（仅此分支计算原模型分数）。\n\n"
+        "建议从 `/docs` 下方的 **内置样例** 三个按钮开始：\n"
         "1. `POST /demo/bad-images` —— 坏图文件名回传 + 各步有效样本数 + 权重；\n"
-        "2. `POST /demo/interrupt-retry` —— 中断回滚核对 + 重试成功。"
+        "2. `POST /demo/interrupt-retry` —— 中断回滚核对 + 重试成功；\n"
+        "3. `POST /demo/inspection-triage` —— 直接判定 / 临界转检 / 服务端复算 / 读图失败 / i32 越界 全路径。"
     ),
     openapi_tags=TAGS,
 )
@@ -92,6 +108,30 @@ def meta() -> Dict[str, Any]:
         "labels": {"0": "intact/完好", "1": "broken/破损"},
         "gradient_rule": "g = (grad_sum_station_a + grad_sum_station_b) / (valid_a + valid_b)",
         "step_atomicity": "任一工位中断 → 权重/步数/两边游标保持步前；重试同一 attempt",
+        "inspection_fixed_point": {
+            "endpoint": "POST /sessions/{session_id}/inspections",
+            "weights_used": "session.history[step-1].weights_after（该步提交后权重快照，训练继续推进也不变）",
+            "quantization": {
+                "z_mean_q": "round(z_mean * Sf)",
+                "z_var_q": "round(z_var * Sf)",
+                "w_mean_q": "round(w_mean * Sw)",
+                "w_var_q": "round(w_var * Sw)",
+                "bias_q": "round(bias * (Sf * Sw))",
+                "controller_score": "w_mean_q*z_mean_q + w_var_q*z_var_q + bias_q",
+                "threshold": "score >= 0 -> broken(1)，与 p_broken>=0.5 <=> logit>=0 一致",
+            },
+            "int32": "每次乘法/加法结果都检查 [-2147483648, 2147483647]，越界 -> int32_overflow -> 转人工",
+            "guarantee": (
+                "最坏量化误差界 Dmax=(|w_mean*Sw|+|z_mean*Sf|+|w_var*Sw|+|z_var*Sf|)/2+1（控制器整数单位）；"
+                "|score| > Dmax+guard 时整数判级与原浮点模型必同号，才采用整数结果"
+            ),
+            "dispositions": {
+                "integer_direct": "整数保证同判 -> 分拣控制器自动判定（不计算原模型分数）",
+                "manual_review": "临界保证不足 / i32 越界 / 读图失败 -> 人工复检队列并回传原因",
+                "server_recompute": "fallback=recompute 时才计算原模型 logit/概率并由服务端给结论",
+            },
+            "demo": "POST /demo/inspection-triage 一键覆盖全部去向",
+        },
     }
 
 
@@ -131,6 +171,27 @@ def demo_bad_images() -> Dict[str, Any]:
 )
 def demo_interrupt_retry() -> Dict[str, Any]:
     return run_interrupt_retry_demo()
+
+
+@app.post(
+    "/demo/inspection-triage",
+    tags=["内置样例"],
+    summary="一键试跑：定点整数送检分拣全路径",
+    description=(
+        "创建 `bad_images` 训练会话并提交第 1 步，合成一张贴近决策边界的临界 PNG，"
+        "然后逐张送检并返回完整报告：\n\n"
+        "- `01/02` 第 1 步权重下明确完好/破损 → **整数控制器直接判定**（含逐运算 i32 轨迹与误差保证）；\n"
+        "- `03` 临界照片 → 量化误差保证不足 → **转人工**（不计算原模型分数）；\n"
+        "- `04` 同一张临界照片 `fallback=recompute` → **服务端复算**原模型；\n"
+        "- `05/06` 伪 PNG / 空文件 → **读图失败原因**与人工去向；\n"
+        "- `07` 显式超大尺度 → 模拟控制器抓到**乘法越 i32** → 转人工（含越界轨迹）；\n"
+        "- `08` 训练推进到第 4 步后仍指定第 1 步 → 核对权重/定点参数/整数分完全一致；\n"
+        "- `09/10` 第 4 步权重下完好/破损 → 直接判定，并附演示级浮点交叉核对。\n\n"
+        "无需请求体。临界图片落盘在 `./data/samples/inspection_triage/`（容器内 `/data/...`）。"
+    ),
+)
+def demo_inspection_triage() -> Dict[str, Any]:
+    return run_inspection_triage_demo()
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +400,152 @@ def interrupt_session(session_id: str, req: InterruptRequest | None = None) -> D
     return {"interrupt_armed": True, "fault": fault,
             "next_hint": f"现在调用 POST /sessions/{session_id}/steps 会在工位 {fault['station']} 中断；"
                          f"返回 409 后再次调用同一接口即可重试原步"}
+
+
+# ---------------------------------------------------------------------------
+# 送检：定点整数控制器
+# ---------------------------------------------------------------------------
+
+
+_INSPECT_EXAMPLES = {
+    "直接判定（第4步权重 + 明确完好照片）": {
+        "summary": "自动选尺度；量化保证成立时返回 integer_direct",
+        "value": {
+            "step": 4,
+            "path": "/data/samples/bad_images/station_a/a_intact_01.png",
+            "fallback": "manual",
+        },
+    },
+    "临界照片转人工（第1步权重 + 合成临界图）": {
+        "summary": "分数贴近阈值、误差保证不足 -> manual_review 并说明原因（不计算原模型分数）",
+        "value": {
+            "step": 1,
+            "path": "/data/samples/inspection_triage/tri_critical_boundary_step1.png",
+            "fallback": "manual",
+        },
+    },
+    "临界照片服务端复算": {
+        "summary": "fallback=recompute：保证不足时才计算原模型分数",
+        "value": {
+            "step": 1,
+            "path": "/data/samples/inspection_triage/tri_critical_boundary_step1.png",
+            "fallback": "recompute",
+        },
+    },
+    "显式大尺度触发 i32 越界": {
+        "summary": "Sf/Sw 过大导致乘法超出 int32 -> 控制器报告越界，照片转人工",
+        "value": {
+            "step": 1,
+            "path": "/data/samples/bad_images/station_a/a_intact_01.png",
+            "fallback": "manual",
+            "feature_scale": 200000,
+            "weight_scale": 20000,
+        },
+    },
+    "读图失败（伪 PNG）": {
+        "summary": "路径存在但不是可解码 PNG -> 200 + manual_review + image_unreadable 原因",
+        "value": {
+            "step": 1,
+            "path": "/data/samples/bad_images/station_a/a_unread_notpng_01.png",
+        },
+    },
+}
+
+
+def _submit_for_session(session_id: str, req: InspectionStepIn) -> Dict[str, Any]:
+    try:
+        session = get_session(session_id)
+    except SessionNotFound as exc:
+        raise HTTPException(
+            status_code=404, detail={"error": "session_not_found", "session_id": session_id}
+        ) from exc
+    try:
+        return run_inspection(
+            session,
+            step=req.step,
+            path=req.path,
+            fallback=req.fallback,
+            feature_scale=req.feature_scale,
+            weight_scale=req.weight_scale,
+        )
+    except StepNotCommitted as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "step_not_committed",
+                "message": str(exc),
+                "session_id": session_id,
+                "requested_step": req.step,
+                "committed_steps": exc.committed_steps,
+                "hint": f"先 POST /sessions/{session_id}/steps 提交到第 {req.step} 步，"
+                        f"或改用 1..{exc.committed_steps} 之间的已提交步号",
+            },
+        ) from exc
+
+
+@app.post(
+    "/sessions/{session_id}/inspections",
+    tags=["送检·定点控制器"],
+    summary="送检一张本地 PNG：用指定已提交步的权重做定点整数打分",
+    openapi_extra={"requestBody": {"content": {"application/json": {"examples": _INSPECT_EXAMPLES}}}},
+    responses={
+        200: {"description": "送检完成；disposition 标明 integer_direct / manual_review / server_recompute"},
+        400: {"description": "请求的步号尚未提交（step_not_committed）"},
+        404: {"description": "训练会话不存在"},
+        422: {"description": "请求参数校验失败（尺度只给一个、step<1 等）"},
+    },
+)
+def submit_session_inspection(session_id: str, req: InspectionStepIn) -> Dict[str, Any]:
+    return _submit_for_session(session_id, req)
+
+
+# 兼容别名路径 /sessions/{id}/inspect
+@app.post(
+    "/sessions/{session_id}/inspect",
+    tags=["送检·定点控制器"],
+    summary="送检别名：等价于 POST /sessions/{session_id}/inspections",
+    include_in_schema=False,
+)
+def submit_session_inspect_alias(session_id: str, req: InspectionStepIn) -> Dict[str, Any]:
+    return _submit_for_session(session_id, req)
+
+
+@app.post(
+    "/inspections",
+    tags=["送检·定点控制器"],
+    summary="送检（顶层路径，session_id 在请求体）",
+    openapi_extra={
+        "requestBody": {
+            "content": {
+                "application/json": {
+                    "examples": {
+                        k: {"summary": v["summary"],
+                            "value": {"session_id": "替换为真实会话ID", **v["value"]}}
+                        for k, v in _INSPECT_EXAMPLES.items()
+                    }
+                }
+            }
+        }
+    },
+    responses={
+        200: {"description": "送检完成"},
+        400: {"description": "步号未提交"},
+        404: {"description": "会话不存在"},
+        422: {"description": "参数校验失败"},
+    },
+)
+def submit_inspection_top_level(req: InspectionSubmitIn) -> Dict[str, Any]:
+    return _submit_for_session(req.session_id, req)
+
+
+@app.post(
+    "/inspect",
+    tags=["送检·定点控制器"],
+    summary="送检别名：等价于 POST /inspections",
+    include_in_schema=False,
+)
+def submit_inspection_top_level_alias(req: InspectionSubmitIn) -> Dict[str, Any]:
+    return _submit_for_session(req.session_id, req)
 
 
 # 统一的 500 兜底，避免异常细节之外的裸连接错误

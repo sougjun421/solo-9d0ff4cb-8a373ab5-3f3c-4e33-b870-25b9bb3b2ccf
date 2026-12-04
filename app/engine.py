@@ -212,6 +212,8 @@ class Session:
         self.history: List[StepRecord] = []
         self.unreadable_log: List[UnreadableRecord] = []
         self.sample_log: List[SampleRecord] = []
+        # 送检记录（每项含完整送检结果；由 app.inspection.run_inspection 追加）
+        self.inspection_log: List[Dict[str, Any]] = []
 
         self.fault: Optional[Dict[str, Any]] = self._fault_to_dict(fault)
         self.last_error: Optional[Dict[str, Any]] = None
@@ -281,6 +283,7 @@ class Session:
             "last_error": self.last_error,
             "unreadable": [u.to_dict() for u in self.unreadable_log],
             "history": [h.to_dict() for h in self.history] if include_history else [],
+            "inspections": list(self.inspection_log),
         }
 
 
